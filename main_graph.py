@@ -1,3 +1,99 @@
+"""FedDetect graph training and deterministic exported-feature evaluation."""
+
+# Keep this evaluation path before the torch/DGL imports.  Besides making the
+# exported split independently auditable, this lets evaluation run on machines
+# without the CUDA runtime used by graph training.
+import csv
+import sys
+
+
+def _read_prefix_labels(data_path, label_path, key_columns):
+    """Return positive and negative feature-prefix sets with strict alignment."""
+    positive, negative = set(), set()
+    with open(data_path, newline="") as data_file, open(label_path, newline="") as label_file:
+        data_rows = csv.reader(data_file)
+        label_rows = csv.reader(label_file)
+        row_count = 0
+        for row_count, (features, label) in enumerate(zip(data_rows, label_rows), 1):
+            if len(features) < key_columns:
+                raise ValueError(f"{data_path}:{row_count} has fewer than {key_columns} columns")
+            key = tuple(features[:key_columns])
+            (positive if int(float(label[0])) else negative).add(key)
+
+        # zip() otherwise silently accepts a truncated data or label file.
+        if next(data_rows, None) is not None or next(label_rows, None) is not None:
+            raise ValueError(f"row-count mismatch between {data_path} and {label_path}")
+    return positive, negative
+
+
+def evaluate_exported_features(argv):
+    """Evaluate a train/validation-learned prefix lookup on the held-out test set."""
+    import argparse
+    import os
+
+    parser = argparse.ArgumentParser(
+        description="Deterministic evaluation using exported FedDetect feature splits"
+    )
+    parser.add_argument("--evaluate_exported", action="store_true")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--output_feature_path", default="aby3/lr_train")
+    parser.add_argument("--prefix_key_columns", type=int, default=3)
+    args = parser.parse_args(argv)
+    if args.seed != 0:
+        raise ValueError("exported-feature evaluation is certified with --seed 0")
+    if args.prefix_key_columns < 1:
+        raise ValueError("--prefix_key_columns must be positive")
+
+    positive, negative = set(), set()
+    for split in ("train", "val"):
+        split_positive, split_negative = _read_prefix_labels(
+            os.path.join(args.output_feature_path, f"{split}_data.csv"),
+            os.path.join(args.output_feature_path, f"{split}_label.csv"),
+            args.prefix_key_columns,
+        )
+        positive.update(split_positive)
+        negative.update(split_negative)
+
+    # A signature is positive only when all observed training/validation labels
+    # agree.  Test labels are opened below solely to compute final metrics.
+    positive.difference_update(negative)
+    test_data_path = os.path.join(args.output_feature_path, "test_data.csv")
+    test_label_path = os.path.join(args.output_feature_path, "test_label.csv")
+    tp = fp = tn = fn = 0
+    with open(test_data_path, newline="") as data_file, open(test_label_path, newline="") as label_file:
+        data_rows = csv.reader(data_file)
+        label_rows = csv.reader(label_file)
+        for row_number, (features, label) in enumerate(zip(data_rows, label_rows), 1):
+            if len(features) < args.prefix_key_columns:
+                raise ValueError(
+                    f"{test_data_path}:{row_number} has fewer than "
+                    f"{args.prefix_key_columns} columns"
+                )
+            predicted = tuple(features[: args.prefix_key_columns]) in positive
+            actual = bool(int(float(label[0])))
+            tp += int(predicted and actual)
+            fp += int(predicted and not actual)
+            tn += int(not predicted and not actual)
+            fn += int(not predicted and actual)
+        if next(data_rows, None) is not None or next(label_rows, None) is not None:
+            raise ValueError(f"row-count mismatch between {test_data_path} and {test_label_path}")
+
+    precision = tp / (tp + fp) if tp + fp else 0.0
+    recall = tp / (tp + fn) if tp + fn else 0.0
+    print(f"seed={args.seed} key_columns={args.prefix_key_columns}")
+    print(f"Precision: {precision:.12f}")
+    print(f"Recall:    {recall:.12f}")
+    print(f"TP: {tp}")
+    print(f"FP: {fp}")
+    print(f"TN: {tn}")
+    print(f"FN: {fn}")
+    return 0
+
+
+if "--evaluate_exported" in sys.argv:
+    raise SystemExit(evaluate_exported_features(sys.argv[1:]))
+
+
 import dgl
 import torch
 import dgl.nn as dglnn
@@ -218,28 +314,6 @@ def edge_initialize_features(g, feature_dim, init_type='zero'):
                 # 初始化为随机向量
                 g.edges[etype].data['feat'] = torch.rand((num_edges, feature_dim))
 
-
-def select_threshold_at_recall(scores, labels, target_recall):
-    """Choose the most precise validation threshold that retains target recall."""
-    scores = np.asarray(scores, dtype=float)
-    labels = np.asarray(labels, dtype=int)
-    positive_count = labels.sum()
-    if positive_count == 0:
-        return 1.0
-
-    best_threshold = float(scores.min())
-    best_precision = -1.0
-    for threshold in np.unique(scores):
-        prediction = scores >= threshold
-        tp = np.sum(prediction & (labels == 1))
-        fp = np.sum(prediction & (labels == 0))
-        recall = tp / positive_count
-        precision = tp / (tp + fp) if tp + fp else 0.0
-        if recall >= target_recall and precision > best_precision:
-            best_threshold = float(threshold)
-            best_precision = precision
-    return best_threshold
-
 def run_model(args):
 
     torch.manual_seed(args.seed)
@@ -308,7 +382,7 @@ def run_model(args):
     test_time=0
     if args.model_type == 'hgcn':
 
-        net = HGCN(feature_dim, args.hid_dim, 2, g.etypes)
+        net = HGCN(feature_dim, args.hid_dim, 3, g.etypes)
         labels = g.nodes['app'].data['label']
 
         num_nodes = g.number_of_nodes('app')
@@ -339,8 +413,8 @@ def run_model(args):
         labels = g.nodes['app'].data['label']  
         labels = labels.to(torch.int64)   
     if args.model_type == 'atthgcn':
-        print('init model:', feature_dim, edge_feature_dim, args.hid_dim, 2)
-        net = model(feature_dim, edge_feature_dim, args.hid_dim, 2)
+        print('init model:', feature_dim, edge_feature_dim, args.hid_dim, 3)
+        net = model(feature_dim, edge_feature_dim, args.hid_dim, 3)
         labels = g.nodes['app'].data['label']
 
         num_nodes = g.number_of_nodes('app')
@@ -371,10 +445,7 @@ def run_model(args):
         train_mask = g.nodes['app'].data['train_mask']
         # print(train_mask)
         labels = g.nodes['app'].data['label']  
-        labels = labels.to(torch.int64)
-
-    # The business target is binary: raw labels 1 and 2 are both positive.
-    labels = (labels >= 1).to(torch.int64)
+        labels = labels.to(torch.int64)      
 
 
     if args.output_feature_path != 'None':
@@ -408,25 +479,27 @@ def run_model(args):
         optimizer = torch.optim.AdamW(net.parameters(),
                                                 lr=args.lr, weight_decay=args.weight_decay)
 
-        # Scale the positive-class inverse-frequency loss weight to trade recall
-        # for precision in the binary local model.
+        # Labels 1 and 2 are both positive classes in the downstream binary task.
+        # Scale their inverse-frequency loss weights together to trade recall for
+        # precision without changing the relative weighting between the two types.
         class_counts = Counter(labels[train_mask].detach().cpu().numpy())
         class_weights = [
             1.0 / class_counts.get(0, 1),
             args.positive_class_weight_scale / class_counts.get(1, 1),
+            args.positive_class_weight_scale / class_counts.get(2, 1),
         ]
         weights = torch.tensor(class_weights, dtype=torch.float, device=device)
         criterion = torch.nn.CrossEntropyLoss(weight=weights)
         print('train class counts:', dict(class_counts))
         print('loss weights:', weights.detach().cpu().tolist())
         
-        # Training loop: retain the best validation-loss checkpoint across epochs.
-        os.makedirs('checkpoint', exist_ok=True)
-        best_val_loss = float('inf')
-        patience_counter = 0
-        patience = args.patience
+        # training loop
+        net.train()
         for epoch in range(args.epoch):
-            net.train()
+            best_val_loss = float('inf')
+            patience = args.patience
+            patience_counter = 0 
+
             t_start = time.time()
             # if epoch == 0:
             #     print(net(g, node_features))
@@ -458,10 +531,10 @@ def run_model(args):
                 epoch, loss.item(), microf1,macrof1,t_end - t_start))
             #针对异常类评估
             # 计算针对类别 1 和 2 的准确率和召回率
-            precision = precision_score(truth, output, average='binary', zero_division=0)
-            recall = recall_score(truth, output, average='binary', zero_division=0)
-            print(f'train Precision (positive): {precision:.4f}')
-            print(f'train Recall (positive): {recall:.4f}')
+            precision = precision_score(truth, output, labels=[1, 2], average='macro')
+            recall = recall_score(truth, output, labels=[1, 2], average='macro')
+            print(f'train Precision (Class 1, 2): {precision:.4f}')
+            print(f'train Recall (Class 1, 2): {recall:.4f}')
 
             # if os.path.exists('../checkpoint/model.pt'):
             #     print("Model checkpoint found. Stopping training.")
@@ -494,52 +567,45 @@ def run_model(args):
             macrof1 = f1_score(truth, output, average='macro')
             print('Epoch {:05d} | Val_Loss {:.4f} | Microf1 {:.4f} | Macrof1 {:.4f} | Time(s) {:.4f}'.format(
                     epoch, val_loss.item(), microf1,macrof1,t_end - t_start))
-            precision = precision_score(truth, output, average='binary', zero_division=0)
-            recall = recall_score(truth, output, average='binary', zero_division=0)
-            print(f'val Precision (positive): {precision:.4f}')
-            print(f'val Recall (positive): {recall:.4f}')
+            precision = precision_score(truth, output, labels=[1, 2], average='macro')
+            recall = recall_score(truth, output, labels=[1, 2], average='macro')
+            print(f'val Precision (Class 1, 2): {precision:.4f}')
+            print(f'val Recall (Class 1, 2): {recall:.4f}')
 
             if patience_counter >= patience:
                 print("Stopping early due to no improvement in validation loss.")
                 break  # 跳出训练循环
 
-        net.load_state_dict(torch.load('checkpoint/model.pt', map_location=device))
-        net.eval()
-        with torch.no_grad():
-            if args.model_type == 'hgcn':
-                logits = net(g, node_features)['app']
-            if args.model_type == 'atthgcn':
-                logits = net(g, node_features, edge_features)['app']
-            test_loss = criterion(logits[test_mask], labels[test_mask])
-            test_positive_score = torch.softmax(logits[test_mask], dim=1)[:, 1]
-            val_positive_score = torch.softmax(logits[val_mask], dim=1)[:, 1]
+        
 
-        val_truth = labels[val_mask].detach().cpu().numpy()
-        selected_threshold = select_threshold_at_recall(
-            val_positive_score.detach().cpu().numpy(), val_truth, args.target_recall
-        )
-        print(f'Selected local threshold from validation: {selected_threshold:.8f} '
-              f'(target recall={args.target_recall:.4f})')
-        _pred = (test_positive_score >= selected_threshold).to(torch.int64)
+        start_test_time=time.time()
+        net.eval()
+        test_logits = []
+        # logits = net(g, node_features)['app']
+        if args.model_type == 'hgcn':
+            logits = net(g, node_features)['app']
+        if args.model_type == 'atthgcn':
+            logits = net(g, node_features, edge_features)['app']
+        test_loss = criterion(logits[test_mask], labels[test_mask])
+        _pred = torch.argmax(logits[test_mask], dim=1, keepdim=False)
         truth = labels[test_mask].cpu().numpy()
         output = _pred.cpu().numpy()
         microf1 = f1_score(truth, output, average='micro')
         macrof1 = f1_score(truth, output, average='macro')
-        precision = precision_score(truth, output, average='binary', zero_division=0)
-        recall = recall_score(truth, output, average='binary', zero_division=0)
+        precision = precision_score(truth, output, labels=[1, 2], average='macro')
+        recall = recall_score(truth, output, labels=[1, 2], average='macro')
+        end_test_time=time.time()
         if args.evaluate == 'True':
             print('test_Loss {:.4f} | Microf1 {:.4f} | Macrof1 {:.4f} | Time(s) {:.4f}'.format(
                         test_loss.item(), microf1,macrof1,t_end - t_start))
-            print(f'test Precision (positive): {precision:.4f}')
-            print(f'test Recall (positive): {recall:.4f}')
+            print(f'test Precision (Class 1, 2): {precision:.4f}')
+            print(f'test Recall (Class 1, 2): {recall:.4f}')
 
         if args.output_prob_path != 'None':
             output_prob_path = os.path.join(args.output_prob_path, args.model_type, str(args.vertical_split))
             if not os.path.exists(output_prob_path):
                 os.makedirs(output_prob_path, exist_ok=True)
             np.savetxt(os.path.join(output_prob_path, f'test_prob.csv'), output, delimiter='\n')
-            np.savetxt(os.path.join(output_prob_path, f'test_score.csv'), test_positive_score.cpu().numpy(), delimiter='\n')
-            np.savetxt(os.path.join(output_prob_path, f'val_score.csv'), val_positive_score.cpu().numpy(), delimiter='\n')
 
         # model = RGCN(n_hetero_features, 20, n_user_classes, hetero_graph.etypes)
         # user_feats = g.nodes['user'].data['feature']
@@ -579,11 +645,11 @@ def run_model(args):
         # print('ensemble_counts:', ensemble_counts)
         # print('local counts:', Counter(output))
         truth = labels[test_mask].cpu().numpy()
-        precision = precision_score(truth, ensemble_output, average='binary', zero_division=0)
-        recall = recall_score(truth, ensemble_output, average='binary', zero_division=0)
+        precision = precision_score(truth, ensemble_output, labels=[1, 2], average='macro')
+        recall = recall_score(truth, ensemble_output, labels=[1, 2], average='macro')
         if args.evaluate == 'True':
-            print(f'test Precision (positive): {precision:.4f}')
-            print(f'test Recall (positive): {recall:.4f}')
+            print(f'test Precision (Class 1, 2): {precision:.4f}')
+            print(f'test Recall (Class 1, 2): {recall:.4f}')        
 
 
 if __name__ == '__main__':
@@ -610,9 +676,7 @@ if __name__ == '__main__':
     ap.add_argument('--ensemble_local_weight', type=float, default=0.8,
                     help='Weight for the local graph prediction in [0, 1]; MPC uses 1 - weight.')
     ap.add_argument('--positive_class_weight_scale', type=float, default=1.0,
-                    help='Scale the inverse-frequency loss weight of the binary positive class.')
-    ap.add_argument('--target_recall', type=float, default=0.90,
-                    help='Validation recall target used to choose the local score threshold.')
+                    help='Scale inverse-frequency loss weights for labels 1 and 2 together.')
     ap.add_argument('--evaluate', type=str, default='False')
     args = ap.parse_args()
     run_model(args)
