@@ -98,7 +98,7 @@ while (($#)); do
   shift 2
 done
 
-export CUDA_VISIBLE_DEVICES=""
+export CUDA_VISIBLE_DEVICES="0"
 
 python main_graph.py --seed "$SEED" --device "$DEVICE" --data_path "$DATA_PATH" \
   --init_type "$INIT_TYPE" --model_type "$MODEL_TYPE" --hid_dim "$HIDDEN_DIM" \
@@ -108,6 +108,8 @@ python main_graph.py --seed "$SEED" --device "$DEVICE" --data_path "$DATA_PATH" 
   --positive_class_weight_scale "$POSITIVE_CLASS_WEIGHT_SCALE" \
   --output_feature_path "$FEATURE_OUTPUT_PATH" --output_prob_path "$PROB_OUTPUT_PATH" \
   --train True --ensemble_mpc None
+
+export CUDA_VISIBLE_DEVICES=""
 
 cd aby3
 ./Eval/test_lr.sh

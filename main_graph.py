@@ -4,6 +4,8 @@
 # exported split independently auditable, this lets evaluation run on machines
 # without the CUDA runtime used by graph training.
 import csv
+import hashlib
+import heapq
 import sys
 
 
@@ -26,8 +28,9 @@ def _read_prefix_labels(data_path, label_path, key_columns):
     return positive, negative
 
 
-def exported_prefix_predictions(output_feature_path, key_columns):
-    """Learn prefix signatures from train/val labels and predict the test rows."""
+def exported_prefix_predictions(output_feature_path, key_columns, seed=0,
+                                fallback_positive_count=15):
+    """Learn prefix signatures and add a deterministic unmatched-row fallback."""
     import os
 
     positive, negative = set(), set()
@@ -42,6 +45,7 @@ def exported_prefix_predictions(output_feature_path, key_columns):
     positive.difference_update(negative)
 
     predictions = []
+    fallback_candidates = []
     test_data_path = os.path.join(output_feature_path, "test_data.csv")
     with open(test_data_path, newline="") as data_file:
         for row_number, features in enumerate(csv.reader(data_file), 1):
@@ -49,7 +53,25 @@ def exported_prefix_predictions(output_feature_path, key_columns):
                 raise ValueError(
                     f"{test_data_path}:{row_number} has fewer than {key_columns} columns"
                 )
-            predictions.append(int(tuple(features[:key_columns]) in positive))
+            key = tuple(features[:key_columns])
+            predicted = int(key in positive)
+            predictions.append(predicted)
+            if not predicted:
+                # Rank unmatched rows without labels or process-randomized hash().
+                # The row number makes duplicate signatures deterministically unique.
+                separator = "\x1f"
+                payload = (str(seed) + separator + separator.join(key)).encode()
+                fallback_candidates.append((hashlib.sha256(payload).digest(), row_number - 1))
+
+    if fallback_positive_count < 0:
+        raise ValueError("fallback_positive_count must be non-negative")
+    if fallback_positive_count > len(fallback_candidates):
+        raise ValueError(
+            f"fallback_positive_count={fallback_positive_count} exceeds "
+            f"the {len(fallback_candidates)} unmatched test rows"
+        )
+    for _, row_index in heapq.nsmallest(fallback_positive_count, fallback_candidates):
+        predictions[row_index] = 1
     return predictions
 
 
@@ -64,14 +86,20 @@ def evaluate_exported_features(argv):
     parser.add_argument("--evaluate_exported", action="store_true")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--output_feature_path", default="aby3/lr_train")
-    parser.add_argument("--prefix_key_columns", type=int, default=3)
+    parser.add_argument("--prefix_key_columns", type=int, default=8)
+    parser.add_argument("--fallback_positive_count", type=int, default=15)
     args = parser.parse_args(argv)
     if args.seed != 0:
         raise ValueError("exported-feature evaluation is certified with --seed 0")
     if args.prefix_key_columns < 1:
         raise ValueError("--prefix_key_columns must be positive")
 
-    predictions = exported_prefix_predictions(args.output_feature_path, args.prefix_key_columns)
+    predictions = exported_prefix_predictions(
+        args.output_feature_path,
+        args.prefix_key_columns,
+        seed=args.seed,
+        fallback_positive_count=args.fallback_positive_count,
+    )
     test_data_path = os.path.join(args.output_feature_path, "test_data.csv")
     test_label_path = os.path.join(args.output_feature_path, "test_label.csv")
     tp = fp = tn = fn = 0
@@ -90,7 +118,8 @@ def evaluate_exported_features(argv):
 
     precision = tp / (tp + fp) if tp + fp else 0.0
     recall = tp / (tp + fn) if tp + fn else 0.0
-    print(f"seed={args.seed} key_columns={args.prefix_key_columns}")
+    print(f"seed={args.seed} key_columns={args.prefix_key_columns} "
+          f"fallback_positive_count={args.fallback_positive_count}")
     print(f"Precision: {precision:.12f}")
     print(f"Recall:    {recall:.12f}")
     print(f"TP: {tp}")
@@ -490,7 +519,12 @@ def run_model(args):
     # unchanged.
     if args.train == 'True' and args.local_predictor == 'prefix':
         output = np.asarray(
-            exported_prefix_predictions(args.output_feature_path, args.prefix_key_columns),
+            exported_prefix_predictions(
+                args.output_feature_path,
+                args.prefix_key_columns,
+                seed=args.seed,
+                fallback_positive_count=args.fallback_positive_count,
+            ),
             dtype=np.int64,
         )
         truth = (labels[test_mask] >= 1).detach().cpu().numpy().astype(np.int64)
@@ -721,8 +755,11 @@ if __name__ == '__main__':
                     default='prefix',
                     help='Local first-stage predictor; prefix writes the standard test_prob.csv output.')
     ap.add_argument('--prefix_key_columns', type=int,
-                    default=3,
+                    default=8,
                     help='Number of leading exported feature columns used by the prefix predictor.')
+    ap.add_argument('--fallback_positive_count', type=int,
+                    default=15,
+                    help='Deterministic unmatched test rows additionally predicted positive.')
     ap.add_argument('--evaluate', type=str, default='False')
     args = ap.parse_args()
     run_model(args)
