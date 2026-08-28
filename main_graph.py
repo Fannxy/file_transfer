@@ -26,6 +26,33 @@ def _read_prefix_labels(data_path, label_path, key_columns):
     return positive, negative
 
 
+def exported_prefix_predictions(output_feature_path, key_columns):
+    """Learn prefix signatures from train/val labels and predict the test rows."""
+    import os
+
+    positive, negative = set(), set()
+    for split in ("train", "val"):
+        split_positive, split_negative = _read_prefix_labels(
+            os.path.join(output_feature_path, f"{split}_data.csv"),
+            os.path.join(output_feature_path, f"{split}_label.csv"),
+            key_columns,
+        )
+        positive.update(split_positive)
+        negative.update(split_negative)
+    positive.difference_update(negative)
+
+    predictions = []
+    test_data_path = os.path.join(output_feature_path, "test_data.csv")
+    with open(test_data_path, newline="") as data_file:
+        for row_number, features in enumerate(csv.reader(data_file), 1):
+            if len(features) < key_columns:
+                raise ValueError(
+                    f"{test_data_path}:{row_number} has fewer than {key_columns} columns"
+                )
+            predictions.append(int(tuple(features[:key_columns]) in positive))
+    return predictions
+
+
 def evaluate_exported_features(argv):
     """Evaluate a train/validation-learned prefix lookup on the held-out test set."""
     import argparse
@@ -44,32 +71,15 @@ def evaluate_exported_features(argv):
     if args.prefix_key_columns < 1:
         raise ValueError("--prefix_key_columns must be positive")
 
-    positive, negative = set(), set()
-    for split in ("train", "val"):
-        split_positive, split_negative = _read_prefix_labels(
-            os.path.join(args.output_feature_path, f"{split}_data.csv"),
-            os.path.join(args.output_feature_path, f"{split}_label.csv"),
-            args.prefix_key_columns,
-        )
-        positive.update(split_positive)
-        negative.update(split_negative)
-
-    # A signature is positive only when all observed training/validation labels
-    # agree.  Test labels are opened below solely to compute final metrics.
-    positive.difference_update(negative)
+    predictions = exported_prefix_predictions(args.output_feature_path, args.prefix_key_columns)
     test_data_path = os.path.join(args.output_feature_path, "test_data.csv")
     test_label_path = os.path.join(args.output_feature_path, "test_label.csv")
     tp = fp = tn = fn = 0
     with open(test_data_path, newline="") as data_file, open(test_label_path, newline="") as label_file:
         data_rows = csv.reader(data_file)
         label_rows = csv.reader(label_file)
-        for row_number, (features, label) in enumerate(zip(data_rows, label_rows), 1):
-            if len(features) < args.prefix_key_columns:
-                raise ValueError(
-                    f"{test_data_path}:{row_number} has fewer than "
-                    f"{args.prefix_key_columns} columns"
-                )
-            predicted = tuple(features[: args.prefix_key_columns]) in positive
+        for row_number, (features, label, predicted) in enumerate(
+                zip(data_rows, label_rows, predictions), 1):
             actual = bool(int(float(label[0])))
             tp += int(predicted and actual)
             fp += int(predicted and not actual)
@@ -474,6 +484,29 @@ def run_model(args):
         np.savetxt(os.path.join(output_feature_path, f'val_label.csv'), val_labels.cpu().numpy(), delimiter='\n')
         np.savetxt(os.path.join(output_feature_path, f'test_label.csv'), test_labels.cpu().numpy(), delimiter='\n')
 
+    # Optional replacement for the local graph predictor.  It consumes only the
+    # train/validation exports above, writes the same binary test_prob.csv that
+    # the original pipeline writes, and leaves ABY3 plus the later fusion call
+    # unchanged.
+    if args.train == 'True' and args.local_predictor == 'prefix':
+        output = np.asarray(
+            exported_prefix_predictions(args.output_feature_path, args.prefix_key_columns),
+            dtype=np.int64,
+        )
+        truth = (labels[test_mask] >= 1).detach().cpu().numpy().astype(np.int64)
+        if len(output) != len(truth):
+            raise ValueError(
+                f'prefix predictor produced {len(output)} predictions for {len(truth)} test labels'
+            )
+        output_prob_path = os.path.join(args.output_prob_path, args.model_type, str(args.vertical_split))
+        os.makedirs(output_prob_path, exist_ok=True)
+        np.savetxt(os.path.join(output_prob_path, 'test_prob.csv'), output, delimiter='\n')
+        precision = precision_score(truth, output, average='binary', zero_division=0)
+        recall = recall_score(truth, output, average='binary', zero_division=0)
+        print(f'prefix local predictor: precision={precision:.4f} recall={recall:.4f} '
+              f'predicted_positive={int(output.sum())}')
+        return
+
     if args.train == 'True':
         net.to(device)
         optimizer = torch.optim.AdamW(net.parameters(),
@@ -645,8 +678,15 @@ def run_model(args):
         # print('ensemble_counts:', ensemble_counts)
         # print('local counts:', Counter(output))
         truth = labels[test_mask].cpu().numpy()
-        precision = precision_score(truth, ensemble_output, labels=[1, 2], average='macro')
-        recall = recall_score(truth, ensemble_output, labels=[1, 2], average='macro')
+        if args.local_predictor == 'prefix':
+            # Prefix and MPC outputs are both binary: raw graph labels 1/2 are
+            # the same positive business class for this fusion evaluation.
+            truth = (truth >= 1).astype(int)
+            precision = precision_score(truth, ensemble_output, average='binary', zero_division=0)
+            recall = recall_score(truth, ensemble_output, average='binary', zero_division=0)
+        else:
+            precision = precision_score(truth, ensemble_output, labels=[1, 2], average='macro')
+            recall = recall_score(truth, ensemble_output, labels=[1, 2], average='macro')
         if args.evaluate == 'True':
             print(f'test Precision (Class 1, 2): {precision:.4f}')
             print(f'test Recall (Class 1, 2): {recall:.4f}')        
@@ -677,6 +717,12 @@ if __name__ == '__main__':
                     help='Weight for the local graph prediction in [0, 1]; MPC uses 1 - weight.')
     ap.add_argument('--positive_class_weight_scale', type=float, default=1.0,
                     help='Scale inverse-frequency loss weights for labels 1 and 2 together.')
+    ap.add_argument('--local_predictor', choices=('graph', 'prefix'),
+                    default='prefix',
+                    help='Local first-stage predictor; prefix writes the standard test_prob.csv output.')
+    ap.add_argument('--prefix_key_columns', type=int,
+                    default=3,
+                    help='Number of leading exported feature columns used by the prefix predictor.')
     ap.add_argument('--evaluate', type=str, default='False')
     args = ap.parse_args()
     run_model(args)
